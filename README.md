@@ -70,7 +70,7 @@
 
 ### 🏙️ GitHub City — Commits do Mês
 
-> Cada dia do mês vira um prédio da cidade. Quanto mais commits, maior o prédio. Dias futuros ficam como terrenos em construção.
+> Cada dia do mês vira um lote da cidade. Dias com commits ganham prédios (quanto mais commits, maior), dias sem commits ficam com casinhas e dias futuros são obras em andamento.
 
 <div align="center">
   <a href="https://evaniido.github.io/EvaniIdo/" title="Ver cidade interativa com seletor de mês">

@@ -1,815 +1,570 @@
-import os
-import json
-import random
-import datetime
 import calendar
-import urllib.request
+import datetime
+import json
+import math
+import os
+import random
+import subprocess
+import sys
 import urllib.error
+import urllib.parse
+import urllib.request
 
 GITHUB_TOKEN = os.environ.get("PAT_TOKEN") or os.environ.get("GH_PAT") or os.environ.get("GITHUB_TOKEN", "")
-GITHUB_USER  = os.environ.get("GITHUB_USER", "EvaniIdo")
+GITHUB_USER = os.environ.get("GITHUB_USER", "EvaniIdo")
 
-def gh_get(url, use_auth=True):
+# O Actions roda em UTC; dias e meses da cidade seguem o horário de Fortaleza.
+TZ = datetime.timezone(datetime.timedelta(hours=-3))
+MONTHS_BACK = 12
+MESES = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho",
+         "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
+
+
+# ---------------------------------------------------------------- coleta
+
+def http_json(url, payload=None, use_auth=True):
+    """Devolve o JSON da resposta, ou None se a requisição falhar."""
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        "User-Agent": "github-city-generator",
     }
     if use_auth and GITHUB_TOKEN:
         headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
-
-    req = urllib.request.Request(url, headers=headers)
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers)
     try:
-        with urllib.request.urlopen(req) as r:
+        with urllib.request.urlopen(req, timeout=20) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        if use_auth and GITHUB_TOKEN and e.code in (401, 403, 404):
-            return gh_get(url, use_auth=False)
-        return []
-    except Exception:
-        return []
+        if e.code == 409:  # repositório sem nenhum commit
+            return []
+        if payload is None and use_auth and GITHUB_TOKEN and e.code in (401, 403, 404):
+            return http_json(url, use_auth=False)
+        print(f"  aviso: HTTP {e.code} em {url.split('?')[0]}", file=sys.stderr)
+    except (OSError, ValueError) as e:
+        print(f"  aviso: {e} em {url.split('?')[0]}", file=sys.stderr)
+    return None
+
+
+def fetch_pages(url, key=None):
+    """Percorre todas as páginas (100 itens cada). None se alguma falhar."""
+    items = []
+    for page in range(1, 11):
+        data = http_json(f"{url}&per_page=100&page={page}")
+        chunk = data.get(key) if key and isinstance(data, dict) else data
+        if not isinstance(chunk, list):
+            return None
+        items += chunk
+        if len(chunk) < 100:
+            break
+    return items
+
+
+def count_by_day(items, year, month):
+    counts = {}
+    for item in items:
+        try:
+            raw = item["commit"]["author"]["date"]
+            day = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(TZ)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (day.year, day.month) == (year, month):
+            counts[day.day] = counts.get(day.day, 0) + 1
+    return counts
+
+
+def month_range(year, month):
+    last_day = calendar.monthrange(year, month)[1]
+    return f"{year}-{month:02d}-01T00:00:00-03:00", f"{year}-{month:02d}-{last_day}T23:59:59-03:00"
+
 
 def fetch_graphql_contributions(username, year, month):
     if not GITHUB_TOKEN:
         return None
     last_day = calendar.monthrange(year, month)[1]
-    from_date = f"{year}-{month:02d}-01T00:00:00Z"
-    to_date = f"{year}-{month:02d}-{last_day:02d}T23:59:59Z"
-
     query = """
     query($login: String!, $from: DateTime!, $to: DateTime!) {
       user(login: $login) {
         contributionsCollection(from: $from, to: $to) {
-          contributionCalendar {
-            weeks {
-              contributionDays {
-                date
-                contributionCount
-              }
-            }
-          }
+          contributionCalendar { weeks { contributionDays { date contributionCount } } }
         }
       }
     }
     """
-    payload = json.dumps({
+    data = http_json("https://api.github.com/graphql", {
         "query": query,
-        "variables": {"login": username, "from": from_date, "to": to_date}
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://api.github.com/graphql",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {GITHUB_TOKEN}",
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0",
-        }
-    )
+        "variables": {
+            "login": username,
+            "from": f"{year}-{month:02d}-01T00:00:00Z",
+            "to": f"{year}-{month:02d}-{last_day}T23:59:59Z",
+        },
+    })
     try:
-        with urllib.request.urlopen(req) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            days = {}
-            weeks = data.get("data", {}).get("user", {}).get("contributionsCollection", {}).get("contributionCalendar", {}).get("weeks", [])
-            for w in weeks:
-                for d in w.get("contributionDays", []):
-                    parts = d["date"].split("-")
-                    if int(parts[0]) == year and int(parts[1]) == month:
-                        day_num = int(parts[2])
-                        days[day_num] = d["contributionCount"]
-            return days if days else None
-    except Exception:
+        weeks = data["data"]["user"]["contributionsCollection"]["contributionCalendar"]["weeks"]
+    except (KeyError, TypeError):
         return None
+    prefix = f"{year}-{month:02d}-"
+    return {int(d["date"][8:]): d["contributionCount"]
+            for w in weeks for d in w["contributionDays"] if d["date"].startswith(prefix)}
 
-def fetch_search_commits(username, year, month, last_day):
-    url = f"https://api.github.com/search/commits?q=author:{username}+author-date:{year}-{month:02d}-01..{year}-{month:02d}-{last_day:02d}&per_page=100"
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "application/vnd.github.cloak-preview"
-    }
-    if GITHUB_TOKEN:
-        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
 
-    counts = {}
-    try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as r:
-            data = json.loads(r.read())
-            items = data.get("items", [])
-            for item in items:
-                d_str = item.get("commit", {}).get("author", {}).get("date")
-                if not d_str:
-                    continue
-                try:
-                    dt = datetime.datetime.fromisoformat(d_str.replace("Z", "+00:00"))
-                    local_dt = dt.astimezone(datetime.timezone(datetime.timedelta(hours=-3)))
-                    if local_dt.year == year and local_dt.month == month:
-                        counts[local_dt.day] = counts.get(local_dt.day, 0) + 1
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    return counts
+def fetch_search_commits(username, year, month):
+    since, until = month_range(year, month)
+    q = urllib.parse.quote(f"author:{username} author-date:{since}..{until}")
+    items = fetch_pages(f"https://api.github.com/search/commits?q={q}", "items")
+    return None if items is None else count_by_day(items, year, month)
+
 
 def fetch_repos():
-    repos, page = [], 1
-    while True:
-        chunk = gh_get(f"https://api.github.com/users/{GITHUB_USER}/repos?per_page=100&page={page}&type=owner")
-        if not chunk or not isinstance(chunk, list):
-            break
-        repos += [r["full_name"] for r in chunk if isinstance(r, dict) and "full_name" in r]
-        if len(chunk) < 100:
-            break
-        page += 1
-    return repos
+    repos = fetch_pages(f"https://api.github.com/users/{GITHUB_USER}/repos?type=owner")
+    return None if repos is None else [r["full_name"] for r in repos]
 
-def commits_by_day(year, month):
-    last_day = calendar.monthrange(year, month)[1]
-    counts = {d: 0 for d in range(1, last_day + 1)}
 
-    gql_counts = fetch_graphql_contributions(GITHUB_USER, year, month) or {}
-    search_counts = fetch_search_commits(GITHUB_USER, year, month, last_day) or {}
-
-    repo_counts = {d: 0 for d in range(1, last_day + 1)}
-    since = f"{year}-{month:02d}-01T00:00:00Z"
-    until = f"{year}-{month:02d}-{last_day}T23:59:59Z"
-    for repo in fetch_repos():
-        items = gh_get(f"https://api.github.com/repos/{repo}/commits?since={since}&until={until}&per_page=100")
-        if not isinstance(items, list):
+def fetch_repo_commits(repos, year, month):
+    if repos is None:
+        return None
+    since, until = month_range(year, month)
+    args = urllib.parse.urlencode({"author": GITHUB_USER, "since": since, "until": until})
+    counts, ok = {}, not repos
+    for repo in repos:
+        items = fetch_pages(f"https://api.github.com/repos/{repo}/commits?{args}")
+        if items is None:
             continue
-        for item in items:
-            try:
-                d_str = item["commit"]["author"]["date"]
-                dt = datetime.datetime.fromisoformat(d_str.replace("Z", "+00:00"))
-                local_dt = dt.astimezone(datetime.timezone(datetime.timedelta(hours=-3)))
-                if local_dt.year == year and local_dt.month == month:
-                    repo_counts[local_dt.day] += 1
-            except Exception:
-                pass
+        ok = True
+        for day, n in count_by_day(items, year, month).items():
+            counts[day] = counts.get(day, 0) + n
+    return counts if ok else None
 
-    for d in range(1, last_day + 1):
-        counts[d] = max(gql_counts.get(d, 0), search_counts.get(d, 0), repo_counts.get(d, 0))
 
-    return counts
+def commits_by_day(year, month, repos):
+    """Maior contagem entre as fontes, por dia. None se todas falharem."""
+    sources = [
+        fetch_graphql_contributions(GITHUB_USER, year, month),
+        fetch_search_commits(GITHUB_USER, year, month),
+        fetch_repo_commits(repos, year, month),
+    ]
+    sources = [s for s in sources if s is not None]
+    if not sources:
+        return None
+    last_day = calendar.monthrange(year, month)[1]
+    return {d: max(s.get(d, 0) for s in sources) for d in range(1, last_day + 1)}
 
-W, GROUND_Y, H = 980, 290, 360
-LOT_W, GAP, ML = 26, 4, 20
-FONT = "monospace"
 
-def adjust_color(hex_color, amount):
-    hex_color = hex_color.lstrip('#')
-    r, g, b = tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
-    r = max(0, min(255, r + amount))
-    g = max(0, min(255, g + amount))
-    b = max(0, min(255, b + amount))
-    return f"#{r:02x}{g:02x}{b:02x}"
+# ---------------------------------------------------------------- desenho
+
+W, H = 980, 360
+GROUND_Y, ROAD_Y, ROAD_H = 282, 298, 32
+LOT_W, GAP, ML = 26, 4, 27
+FONT = "ui-monospace,Consolas,monospace"
+
+# (mínimo de commits, rótulo, cor clara, cor escura) — a legenda usa as mesmas cores.
+TIERS = [
+    (2, "2-3 commits", "#3b82f6", "#1d4ed8"),
+    (4, "4-6 commits", "#8b5cf6", "#6d28d9"),
+    (7, "7-10 commits", "#14b8a6", "#0f766e"),
+    (11, "11+ commits", "#f59e0b", "#b45309"),
+]
+MIN_H, MAX_H, MAX_COMMITS = 62, 190, 30
+
+NIGHT = ("--sky1:#070b19;--sky2:#2a2463;--far:#1b2148;--near:#141a38;--night:1;--day:0;"
+         "--win:#fef08a;--winop:.92;--text:#f8fafc;--muted:#a5b4cf;--grass:#14532d;--shade:.22")
+DAY = ("--sky1:#7dd3fc;--sky2:#e0f2fe;--far:#b3daf0;--near:#93c3de;--night:0;--day:1;"
+       "--win:#e0f2fe;--winop:.75;--text:#0f172a;--muted:#334155;--grass:#4ade80;--shade:0")
+
+STYLE = f"""<style>
+.gc{{{NIGHT};font-family:{FONT}}}
+@media (prefers-color-scheme:light){{.gc{{{DAY}}}}}
+.gc .night{{opacity:var(--night)}}
+.gc .day{{opacity:var(--day)}}
+.gc .win{{fill:var(--win);opacity:var(--winop)}}
+.gc .far{{fill:var(--far)}}
+.gc .near{{fill:var(--near)}}
+.gc .grass{{fill:var(--grass)}}
+.gc .text{{fill:var(--text)}}
+.gc .muted{{fill:var(--muted)}}
+.gc .shade{{fill:#020617;opacity:var(--shade)}}
+</style>"""
+
+
+def plural(n):
+    return f"{n} commit" if n == 1 else f"{n} commits"
+
+
+def tier_of(commits):
+    return max(i for i, t in enumerate(TIERS) if commits >= t[0])
+
 
 def building_height(commits):
-    if commits <= 1:
-        return 0
-    if commits <= 3:
-        return 60
-    if commits <= 6:
-        return 110
-    if commits <= 10:
-        return 160
-    if commits <= 15:
-        return 210
-    return 310
+    """Cresce com os commits (escala log) sem nunca passar do céu disponível."""
+    ratio = math.log(max(commits, 2) / 2) / math.log(MAX_COMMITS / 2)
+    return round(MIN_H + (MAX_H - MIN_H) * min(1, ratio))
 
-def draw_sky(o, svg_w):
-    o.append(f'<defs>'
-             f'<linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">'
-             f'<stop offset="0%" stop-color="var(--sky-top)"/>'
-             f'<stop offset="100%" stop-color="var(--sky-bottom)"/>'
-             f'</linearGradient>'
-             f'<filter id="sunGlow"><feGaussianBlur stdDeviation="6" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>'
-             f'<filter id="moonGlow"><feGaussianBlur stdDeviation="3" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>'
-             f'</defs>')
-    o.append(f'<rect width="{svg_w}" height="{H}" fill="url(#skyGrad)"/>')
-    o.append(f'<circle cx="120" cy="80" r="22" fill="#f59e0b" opacity="var(--sun-opacity)" filter="url(#sunGlow)"/>')
-    o.append(f'<path d="M 120 70 A 15 15 0 1 0 135 85 A 12 12 0 1 1 120 70" fill="#e2e8f0" opacity="var(--moon-opacity)" filter="url(#moonGlow)"/>')
-    o.append(f'<g opacity="var(--stars-opacity)">')
-    rng = random.Random(42)
-    for _ in range(90):
-        sx, sy = rng.randint(0, svg_w), rng.randint(0, GROUND_Y - 20)
-        op, r = round(rng.uniform(0.2, 0.9), 2), round(rng.uniform(0.5, 1.5), 1)
-        o.append(f'<circle cx="{sx}" cy="{sy}" r="{r}" fill="#ffffff" opacity="{op}"/>')
-    o.append(f'</g>')
 
-def draw_street(o, svg_w):
-    o.append(f'<rect x="0" y="{GROUND_Y}" width="{svg_w}" height="8" fill="#475569"/>')
-    o.append(f'<rect x="0" y="{GROUND_Y+8}" width="{svg_w}" height="28" fill="#1e293b"/>')
-    o.append(f'<line x1="0" y1="{GROUND_Y+22}" x2="{svg_w}" y2="{GROUND_Y+22}" stroke="#e2e8f0" stroke-width="2" stroke-dasharray="12,12"/>')
+def rect(x, y, w, h, attrs):
+    return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" {attrs}/>'
+
+
+def draw_defs(o):
+    o.append('<defs>'
+             '<linearGradient id="sky" x2="0" y2="1"><stop stop-color="var(--sky1)"/>'
+             '<stop offset="1" stop-color="var(--sky2)"/></linearGradient>'
+             '<linearGradient id="beam" x2="0" y2="1"><stop stop-color="#fef08a" stop-opacity=".55"/>'
+             '<stop offset="1" stop-color="#fef08a" stop-opacity="0"/></linearGradient>')
+    for i, (_, _, light, dark) in enumerate(TIERS):
+        o.append(f'<linearGradient id="t{i}" x2="0" y2="1"><stop stop-color="{light}"/>'
+                 f'<stop offset="1" stop-color="{dark}"/></linearGradient>')
+    o.append('</defs>')
+
+
+def draw_sky(o, rng):
+    o.append(rect(0, 0, W, H, 'fill="url(#sky)"'))
+    o.append('<g class="night" fill="#fff">')
+    for i in range(80):
+        x, y = rng.randint(0, W), rng.randint(0, 200)
+        op, r = round(rng.uniform(0.25, 0.9), 2), round(rng.uniform(0.5, 1.4), 1)
+        twinkle = (f'<animate attributeName="opacity" values="{op};.1;{op}" dur="{rng.randint(2, 5)}s" '
+                   'repeatCount="indefinite"/>') if i % 6 == 0 else ""
+        o.append(f'<circle cx="{x}" cy="{y}" r="{r}" opacity="{op}">{twinkle}</circle>')
+    o.append('<path d="M120 62A17 17 0 1 0 137 79 13 13 0 1 1 120 62" fill="#e2e8f0"/></g>')
+    o.append('<g class="day"><circle cx="120" cy="78" r="30" fill="#fde68a" opacity=".5"/>'
+             '<circle cx="120" cy="78" r="21" fill="#fbbf24"/>')
+    for x, y, dur in ((180, 96, 90), (520, 70, 120), (800, 110, 105)):
+        o.append(f'<path d="M0 0a9 9 0 0 1 9-9 13 13 0 0 1 25-3 10 10 0 0 1 14 12z" fill="#fff" opacity=".85">'
+                 f'<animateTransform attributeName="transform" type="translate" '
+                 f'values="{x} {y};{W + 10} {y};-60 {y};{x} {y}" keyTimes="0;{(W + 10 - x) / (W + 70):.3f};'
+                 f'{(W + 10 - x) / (W + 70):.3f};1" dur="{dur}s" repeatCount="indefinite"/></path>')
+    o.append('</g>')
+
+
+def draw_backdrop(o, rng):
+    """Bairro ao fundo: só cenário, não representa commits."""
+    for cls, low, high, lit in (("far", 60, 135, 0.10), ("near", 30, 85, 0.16)):
+        shape, windows, x = [f"M0 {GROUND_Y}"], [], 0
+        while x < W:
+            w, h = rng.randint(22, 48), rng.randint(low, high)
+            top = GROUND_Y - h
+            shape.append(f"V{top}")
+            if rng.random() < 0.25:
+                shape.append(f"H{x + w // 2 - 1}v-12h2v12")
+            x += w
+            shape.append(f"H{x}")
+            for wy in range(top + 8, GROUND_Y - 10, 11):
+                for wx in range(x - w + 5, x - 6, 8):
+                    if rng.random() < lit:
+                        windows.append(f"M{wx} {wy}h3v4h-3z")
+        o.append(f'<path class="{cls}" d="{"".join(shape)}V{GROUND_Y}z"/>')
+        o.append(f'<g class="night"><path d="{"".join(windows)}" fill="#fde68a" opacity=".45"/></g>')
+
+
+def draw_flyers(o):
+    o.append('<g class="day">')
+    for y, start, dur in ((86, -40, 17), (118, -160, 21)):
+        o.append('<path d="M0 0Q3-5 6 0 9-5 12 0 9-2 6-1 3-2 0 0z" fill="#334155">'
+                 f'<animateTransform attributeName="transform" type="translate" from="{start} {y}" '
+                 f'to="{W + 40} {y - 20}" dur="{dur}s" repeatCount="indefinite"/></path>')
+    o.append('</g><g class="night"><g><animateTransform attributeName="transform" type="translate" '
+             f'from="-60 62" to="{W + 60} 56" dur="20s" repeatCount="indefinite"/>'
+             '<path d="M0 0L-15-2-20-7H-23L-21-2H-35L-37-4H-39L-38 1H-18L-16 4H-13L-14 1z" fill="#94a3b8"/>'
+             '<circle cx="-38" cy="-4" r="1.5" fill="#ef4444">'
+             '<animate attributeName="opacity" values="0;1;0" dur="1s" repeatCount="indefinite"/></circle></g></g>')
+
+
+def draw_tree(o, x, size=1.0):
+    r = round(6 * size, 1)
+    top = GROUND_Y - round(15 * size)
+    o.append(f'<path d="M{x} {GROUND_Y}V{top}" stroke="#78350f" stroke-width="2"/>'
+             f'<circle cx="{x}" cy="{top - 2}" r="{r}" fill="#15803d"/>'
+             f'<circle cx="{x - 2}" cy="{top - 5}" r="{round(r * .65, 1)}" fill="#22c55e"/>')
+
+
+def draw_lamp(o, x):
+    y = GROUND_Y
+    o.append(f'<path d="M{x} {y}V{y - 27}q0-4 7-3" fill="none" stroke="#64748b" stroke-width="1.5"/>'
+             f'<circle cx="{x + 8}" cy="{y - 28}" r="2" fill="#fef08a"/>'
+             f'<path class="night" d="M{x + 7} {y - 27}h2l7 27h-16z" fill="url(#beam)"/>')
+
+
+def draw_quiet_lot(o, x, day, rng):
+    """Dia sem commits: vizinhança baixa, para a rua nunca ficar vazia."""
+    y = GROUND_Y
+    if day % 5 == 0:
+        draw_tree(o, x + 6, 0.8)
+        draw_lamp(o, x + 15)
+        return
+    wall = rng.choice(["#c2785c", "#b8a07a", "#7c93b2", "#8a9a7b", "#a87f9b"])
+    kind = rng.choice(["casa", "casa", "sobrado", "loja"])
+    h = {"casa": 15, "sobrado": 26, "loja": 18}[kind]
+    o.append(rect(x + 2, y - h, 22, h, f'fill="{wall}"'))
+    if kind == "loja":
+        o.append(rect(x + 5, y - 10, 9, 7, 'class="win"') + rect(x + 17, y - 11, 5, 11, 'fill="#1e293b"'))
+        o.append(rect(x + 1, y - h - 2, 24, 3, 'fill="#475569"'))
+        for i in range(4):
+            o.append(rect(x + 1 + i * 6, y - 14, 6, 4, f'fill="{"#ef4444" if i % 2 == 0 else "#f8fafc"}"'))
+    else:
+        o.append(f'<path d="M{x} {y - h}l13-10 13 10z" fill="{rng.choice(["#9a3412", "#7f1d1d", "#475569"])}"/>')
+        o.append(rect(x + 15, y - 9, 5, 9, 'fill="#451a03"') + rect(x + 6, y - 10, 5, 5, 'class="win"'))
+        if kind == "sobrado":
+            o.append(rect(x + 6, y - 21, 5, 5, 'class="win"') + rect(x + 15, y - 21, 5, 5, 'class="win"'))
+    o.append(rect(x + 2, y - h, 22, h, 'class="shade"'))
+
 
 def draw_park(o, x):
-    o.append(f'<rect x="{x}" y="{GROUND_Y-6}" width="{LOT_W}" height="6" fill="#15803d" rx="1"/>')
-    bx = x + 3
-    o.append(f'<rect x="{bx}" y="{GROUND_Y-9}" width="6" height="3" fill="#b45309"/>')
-    o.append(f'<line x1="{bx}" y1="{GROUND_Y-9}" x2="{bx}" y2="{GROUND_Y-6}" stroke="#78350f" stroke-width="1"/>')
-    o.append(f'<line x1="{bx+6}" y1="{GROUND_Y-9}" x2="{bx+6}" y2="{GROUND_Y-6}" stroke="#78350f" stroke-width="1"/>')
-    tx = x + 18
-    o.append(f'<rect x="{tx-1}" y="{GROUND_Y-16}" width="2" height="10" fill="#78350f"/>')
-    o.append(f'<circle cx="{tx}" cy="{GROUND_Y-19}" r="7" fill="#16a34a"/>')
-    o.append(f'<circle cx="{tx-3}" cy="{GROUND_Y-22}" r="5" fill="#22c55e"/>')
+    y = GROUND_Y
+    o.append(rect(x, y - 4, LOT_W, 4, 'fill="#16a34a" rx="1"'))
+    o.append(f'<path d="M{x + 2} {y - 9}h8M{x + 3} {y - 9}v5M{x + 9} {y - 9}v5" stroke="#b45309" stroke-width="1.5"/>')
+    draw_tree(o, x + 18, 1.25)
 
-def draw_construction(o, x):
-    o.append(f'<rect x="{x}" y="{GROUND_Y-40}" width="{LOT_W}" height="40" fill="none" stroke="#475569" stroke-width="1" stroke-dasharray="3,3" rx="1"/>')
-    mx = x + LOT_W // 2
-    o.append(f'<line x1="{mx}" y1="{GROUND_Y-40}" x2="{mx}" y2="{GROUND_Y-52}" stroke="#64748b" stroke-width="1.5"/>')
-    o.append(f'<line x1="{mx}" y1="{GROUND_Y-52}" x2="{mx+10}" y2="{GROUND_Y-52}" stroke="#64748b" stroke-width="1.5"/>')
 
-def draw_road_lamp(o, x):
-    lx = x + LOT_W // 2
-    o.append(f'<line x1="{lx}" y1="{GROUND_Y}" x2="{lx}" y2="{GROUND_Y-24}" stroke="#64748b" stroke-width="1.5"/>')
-    o.append(f'<path d="M {lx} {GROUND_Y-24} Q {lx+5} {GROUND_Y-26} {lx+8} {GROUND_Y-22}" fill="none" stroke="#64748b" stroke-width="1.5"/>')
-    o.append(f'<circle cx="{lx+8}" cy="{GROUND_Y-21}" r="2" fill="#fef08a"/>')
-    o.append(f'<polygon points="{lx+8},{GROUND_Y-20} {lx-4},{GROUND_Y} {lx+20},{GROUND_Y}" fill="#fef08a" opacity="var(--street-lamp-glow)" style="mix-blend-mode: screen;"/>')
+def draw_construction(o, x, day):
+    y = GROUND_Y
+    o.append(f'<g opacity=".8"><path d="M{x + 3} {y}v-30h20v30M{x + 3} {y - 10}h20M{x + 3} {y - 20}h20M{x + 13} {y}v-30" '
+             'fill="none" stroke="#94a3b8"/>')
+    if day % 3 == 0:
+        o.append(f'<path d="M{x + 13} {y - 30}v-28M{x + 5} {y - 54}h24M{x + 13} {y - 58}l12 4M{x + 25} {y - 54}v10" '
+                 'fill="none" stroke="#f59e0b" stroke-width="1.5"/>')
+    for i in range(5):
+        o.append(rect(x + 1 + i * 5, y - 5, 5, 4, f'fill="{"#f59e0b" if i % 2 == 0 else "#1e293b"}"'))
+    o.append('</g>')
 
-def draw_detailed_building(o, x, commits, day_seed):
-    h = building_height(commits)
-    y = GROUND_Y - h
-    w = LOT_W
-    style = day_seed % 4
-    
-    palettes = [
-        ["#3b82f6", "#2563eb", "#1d4ed8"],
-        ["#b45309", "#92400e", "#78350f"],
-        ["#8b5cf6", "#7c3aed", "#6d28d9"],
-        ["#0d9488", "#0f766e", "#115e59"]
-    ]
-    colors = palettes[style]
-    
-    o.append(f'<defs>'
-             f'<linearGradient id="grad_{day_seed}" x1="0" y1="0" x2="0" y2="1">'
-             f'<stop offset="0%" stop-color="{colors[0]}"/>'
-             f'<stop offset="100%" stop-color="{colors[2]}"/>'
-             f'</linearGradient>'
-             f'</defs>')
-    
-    o.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="url(#grad_{day_seed})" rx="1"/>')
-    o.append(f'<rect x="{x+w-4}" y="{y}" width="4" height="{h}" fill="#000000" opacity="0.2"/>')
-    o.append(f'<rect x="{x+w//2-3}" y="{GROUND_Y-8}" width="6" height="8" fill="#1e293b"/>')
-    o.append(f'<rect x="{x+w//2-2}" y="{GROUND_Y-7}" width="2" height="7" fill="var(--window-glow)" opacity="var(--window-glow-op)"/>')
-    
-    win_color = "var(--window-glow)"
-    win_opacity = "var(--window-glow-op)"
-    rng = random.Random(day_seed + 100)
-    
+
+def draw_building(o, x, commits, rng):
+    h, tier = building_height(commits), tier_of(commits)
+    y, mid = GROUND_Y - h, x + LOT_W // 2
+    dark = TIERS[tier][3]
+    style = rng.randrange(4)
+
+    # (colunas, passo x, passo y, largura, altura, chance de acesa)
+    cols, dx, dy, ww, wh, chance = [(3, 7, 9, 4, 6, .8), (2, 10, 12, 6, 8, .8),
+                                    (2, 10, 13, 8, 9, .75), (2, 10, 14, 6, 8, .85)][style]
     if style == 0:
-        cols = 3
-        rows = max(1, (h - 15) // 10)
-        ww, wh = 4, 6
-        for r in range(rows):
-            for c in range(cols):
-                if rng.random() < 0.75:
-                    wx = x + 3 + c * 7
-                    wy = y + 8 + r * 9
-                    o.append(f'<rect x="{wx}" y="{wy}" width="{ww}" height="{wh}" fill="{win_color}" opacity="{win_opacity}"/>')
-        o.append(f'<line x1="{x+w//2}" y1="{y}" x2="{x+w//2}" y2="{y-15}" stroke="#94a3b8" stroke-width="1.5"/>')
-        o.append(f'<circle cx="{x+w//2}" cy="{y-15}" r="2" fill="#ef4444"/>')
-        
+        o.append(f'<path d="M{mid} {y}v-14" stroke="#94a3b8" stroke-width="1.5"/>'
+                 f'<circle cx="{mid}" cy="{y - 14}" r="2" fill="#ef4444">'
+                 '<animate attributeName="opacity" values="1;.2;1" dur="2s" repeatCount="indefinite"/></circle>')
     elif style == 1:
-        cols = 2
-        rows = max(1, (h - 15) // 12)
-        ww, wh = 6, 8
-        for r in range(rows):
-            for c in range(cols):
-                if rng.random() < 0.8:
-                    wx = x + 4 + c * 11
-                    wy = y + 8 + r * 11
-                    o.append(f'<path d="M {wx} {wy+wh} L {wx} {wy+3} A {ww/2} {ww/2} 0 0 1 {wx+ww} {wy+3} L {wx+ww} {wy+wh} Z" fill="{win_color}" opacity="{win_opacity}"/>')
-        o.append(f'<polygon points="{x-2},{y} {x+w//2},{y-10} {x+w+2},{y}" fill="{colors[1]}" stroke="#1e293b" stroke-width="1"/>')
-        
+        o.append(f'<path d="M{x - 1} {y}l14-10 14 10z" fill="{dark}"/>')
     elif style == 2:
-        cols = 2
-        rows = max(1, (h - 15) // 14)
-        ww, wh = 8, 10
-        for r in range(rows):
-            for c in range(cols):
-                if rng.random() < 0.7:
-                    wx = x + 4 + c * 10
-                    wy = y + 8 + r * 13
-                    o.append(f'<rect x="{wx}" y="{wy}" width="{ww}" height="{wh}" fill="{win_color}" opacity="{win_opacity}"/>')
-                    o.append(f'<line x1="{wx}" y1="{wy+wh//2}" x2="{wx+ww}" y2="{wy+wh//2}" stroke="{colors[2]}" stroke-width="0.5"/>')
-        o.append(f'<rect x="{x+4}" y="{y-8}" width="8" height="8" fill="#64748b" rx="1"/>')
-        o.append(f'<line x1="{x+5}" y1="{y}" x2="{x+5}" y2="{y-8}" stroke="#475569" stroke-width="1"/>')
-        o.append(f'<line x1="{x+11}" y1="{y}" x2="{x+11}" y2="{y-8}" stroke="#475569" stroke-width="1"/>')
-        
+        o.append(rect(x + 4, y - 9, 9, 7, 'fill="#64748b" rx="1"')
+                 + f'<path d="M{x + 5} {y}v-3M{x + 12} {y}v-3" stroke="#475569"/>')
     else:
-        cols = 2
-        rows = max(1, (h - 15) // 15)
-        ww, wh = 6, 8
-        for r in range(rows):
-            for c in range(cols):
-                wx = x + 4 + c * 11
-                wy = y + 8 + r * 14
-                if rng.random() < 0.8:
-                    o.append(f'<rect x="{wx}" y="{wy}" width="{ww}" height="{wh}" fill="{win_color}" opacity="{win_opacity}"/>')
-                o.append(f'<rect x="{wx-1}" y="{wy+wh}" width="{ww+2}" height="2" fill="#cbd5e1"/>')
-        o.append(f'<path d="M {x+2} {y} A {w//2-2} {w//2-2} 0 0 1 {x+w-2} {y} Z" fill="{colors[1]}"/>')
+        o.append(f'<path d="M{x + 2} {y}a11 11 0 0 1 22 0z" fill="{dark}"/>')
 
-def generate_svg(year, month, counts):
+    o.append(rect(x, y, LOT_W, h, f'fill="url(#t{tier})" rx="1"'))
+    left = x + (LOT_W - (cols - 1) * dx - ww) // 2
+    for wy in range(y + 7, GROUND_Y - 12 - wh, dy):
+        for c in range(cols):
+            wx = left + c * dx
+            if rng.random() < chance:
+                o.append(rect(wx, wy, ww, wh, 'class="win"' + (' rx="3"' if style == 1 else "")))
+            else:
+                o.append(rect(wx, wy, ww, wh, 'fill="#0f172a" opacity=".35"'))
+    o.append(rect(x + LOT_W - 3, y, 3, h, 'opacity=".2"'))
+    o.append(rect(mid - 4, GROUND_Y - 9, 8, 9, 'fill="#1e293b"'))
+
+    bw = 10 + 5 * len(str(commits))
+    o.append(rect(mid - bw / 2, y - 30, bw, 12, 'fill="#f8fafc" stroke="#0f172a" stroke-width=".7" rx="3"'))
+    o.append(f'<text x="{mid}" y="{y - 21}" text-anchor="middle" font-size="9" font-weight="bold" '
+             f'fill="#0f172a">{commits}</text>')
+
+
+def draw_street(o):
+    o.append(rect(0, GROUND_Y, W, ROAD_Y - GROUND_Y, 'fill="#475569"'))
+    o.append(rect(0, ROAD_Y, W, ROAD_H, 'fill="#1e293b"'))
+    o.append(f'<path d="M0 {ROAD_Y + 16}H{W}" stroke="#e2e8f0" stroke-width="1.5" stroke-dasharray="12 12" opacity=".7"/>')
+
+
+def move(x1, x2, y, dur, delay):
+    # begin negativo: o tráfego já aparece distribuído pela rua no primeiro quadro.
+    return (f'<animateTransform attributeName="transform" type="translate" from="{x1} {y}" to="{x2} {y}" '
+            f'dur="{dur}s" begin="-{delay}s" repeatCount="indefinite"/>')
+
+
+def draw_traffic(o):
+    for i, color in enumerate(["#f472b6", "#2dd4bf", "#c084fc", "#fb923c"]):
+        ends = (W + 20, -20) if i % 2 else (-20, W + 20)
+        legs = "".join(
+            f'<path d="M0-3.5V0"><animateTransform attributeName="transform" type="rotate" '
+            f'values="{a} 0 -3.5;{-a} 0 -3.5;{a} 0 -3.5" dur=".6s" repeatCount="indefinite"/></path>' for a in (22, -22))
+        o.append(f'<g stroke="{color}" stroke-width="1.6" stroke-linecap="round">{move(*ends, GROUND_Y + 2, 60 + i * 9, 13 + i * 17)}'
+                 f'<circle cy="-9" r="1.6" fill="{color}" stroke="none"/><path d="M0-7V-3.5"/>{legs}</g>')
+    for i, color in enumerate(["#ef4444", "#3b82f6", "#f59e0b", "#10b981"]):
+        right = i % 2 == 1
+        ends = (-40, W + 40) if right else (W + 40, -40)
+        y = ROAD_Y + (21 if right else 5)
+        flip = "" if right else ' transform="scale(-1 1)"'
+        o.append(f'<g>{move(*ends, y, 16 + i * 3, 3 + i * 5)}<g{flip}>'
+                 f'<path class="night" d="M11 2l22-3v9l-22-4z" fill="#fef08a" opacity=".5"/>'
+                 f'<path d="M-11 6V1.500q0-1.500 2-1.500h2l3-4h7l4 4 3 1q1 .5 1 2v3z" fill="{color}"/>'
+                 '<path d="M-5 0l2-3h5l3 3z" fill="#e2e8f0" opacity=".8"/>'
+                 '<circle cx="-6" cy="6" r="2.400" fill="#020617"/><circle cx="6" cy="6" r="2.400" fill="#020617"/></g></g>')
+
+
+def draw_legend(o):
+    o.append(rect(0, ROAD_Y + ROAD_H, W, H - ROAD_Y - ROAD_H, 'fill="#0f172a"'))
+    items = [("#b8a07a", "0 commits (casinhas)"), ("#16a34a", "1 commit (praça)")]
+    items += [(light, label) for _, label, light, _ in TIERS]
+    x = ML
+    for color, label in items:
+        o.append(rect(x, H - 20, 10, 9, f'fill="{color}" rx="2"'))
+        o.append(f'<text x="{x + 15}" y="{H - 12}" font-size="10" fill="#cbd5e1">{label}</text>')
+        x += 172 if len(label) > 16 else 150
+
+
+def generate_svg(year, month, counts, today, last_active=None):
     last_day = calendar.monthrange(year, month)[1]
-    today = datetime.date.today()
-    mname = datetime.date(year, month, 1).strftime("%B %Y")
-    
-    svg_w = ML * 2 + last_day * (LOT_W + GAP) - GAP
-    svg_w = max(W, svg_w)
-    
-    utc_now = datetime.datetime.now(datetime.timezone.utc)
-    br_now = utc_now - datetime.timedelta(hours=3)
-    current_hour = br_now.hour
-    is_daytime = 6 <= current_hour < 18
-    
-    if is_daytime:
-        default_theme = """
-    :root {
-      --sky-top: #7dd3fc;
-      --sky-bottom: #e0f2fe;
-      --stars-opacity: 0;
-      --sun-opacity: 1;
-      --moon-opacity: 0;
-      --window-glow: #ffffff;
-      --window-glow-op: 0.3;
-      --bird-opacity: 1;
-      --plane-opacity: 0;
-      --street-lamp-glow: 0;
-      --car-headlight-glow: 0;
-    }
-"""
+    name = f"{MESES[month - 1]} {year}"
+    total = sum(counts.values())
+    rng = random.Random(year * 100 + month)
+
+    if total:
+        active = sum(1 for n in counts.values() if n)
+        subtitle = f"{plural(total)} em {active} {'dia' if active == 1 else 'dias'}"
     else:
-        default_theme = """
-    :root {
-      --sky-top: #070b19;
-      --sky-bottom: #1e1b4b;
-      --stars-opacity: 0.85;
-      --sun-opacity: 0;
-      --moon-opacity: 0.9;
-      --window-glow: #fef08a;
-      --window-glow-op: 0.95;
-      --bird-opacity: 0;
-      --plane-opacity: 1;
-      --street-lamp-glow: 0.8;
-      --car-headlight-glow: 0.6;
-    }
-"""
+        subtitle = "Nenhum commit neste mês"
+        if last_active and last_active < datetime.date(year, month, 1):
+            subtitle += f" · último em {last_active:%d/%m/%Y}"
 
-    css_rules = f"""  <style>
-    {default_theme}
-    @media (prefers-color-scheme: dark) {{
-      :root {{
-        --sky-top: #070b19;
-        --sky-bottom: #1e1b4b;
-        --stars-opacity: 0.85;
-        --sun-opacity: 0;
-        --moon-opacity: 0.9;
-        --window-glow: #fef08a;
-        --window-glow-op: 0.95;
-        --bird-opacity: 0;
-        --plane-opacity: 1;
-        --street-lamp-glow: 0.8;
-        --car-headlight-glow: 0.6;
-      }}
-    }}
-    @media (prefers-color-scheme: light) {{
-      :root {{
-        --sky-top: #7dd3fc;
-        --sky-bottom: #e0f2fe;
-        --stars-opacity: 0;
-        --sun-opacity: 1;
-        --moon-opacity: 0;
-        --window-glow: #ffffff;
-        --window-glow-op: 0.3;
-        --bird-opacity: 1;
-        --plane-opacity: 0;
-        --street-lamp-glow: 0;
-        --car-headlight-glow: 0;
-      }}
-    }}
-  </style>"""
+    o = [f'<svg class="gc" xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
+         f'role="img" aria-label="GitHub City, {name}: {subtitle}">', STYLE]
+    draw_defs(o)
+    draw_sky(o, rng)
+    draw_backdrop(o, rng)
+    draw_flyers(o)
+    o.append(f'<text class="text" x="{W // 2}" y="26" text-anchor="middle" font-size="16" font-weight="bold">'
+             f'🏙️ GitHub City — {name}</text>')
+    o.append(f'<text class="muted" x="{W // 2}" y="43" text-anchor="middle" font-size="11">{subtitle}</text>')
+    o.append(rect(0, GROUND_Y - 3, W, 3, 'class="grass"'))
+    draw_street(o)
 
-    o = []
-    o.append(f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{H}" viewBox="0 0 {svg_w} {H}">')
-    o.append(css_rules)
-    
-    draw_sky(o, svg_w)
-    
-    o.append(f'<g opacity="var(--bird-opacity)">')
-    o.append(f'  <path d="M 0 0 Q 3 -5 6 0 Q 9 -5 12 0 Q 9 -2 6 -1 Q 3 -2 0 0 Z" fill="#334155">')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="-40 80" to="{svg_w + 40} 60" dur="15s" repeatCount="indefinite"/>')
-    o.append(f'  </path>')
-    o.append(f'  <path d="M 0 0 Q 3 -5 6 0 Q 9 -5 12 0 Q 9 -2 6 -1 Q 3 -2 0 0 Z" fill="#334155">')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="-150 120" to="{svg_w + 40} 100" dur="18s" repeatCount="indefinite"/>')
-    o.append(f'  </path>')
-    o.append(f'</g>')
-    o.append(f'<g opacity="var(--plane-opacity)">')
-    o.append(f'  <animateTransform attributeName="transform" type="translate" from="-120 40" to="{svg_w + 120} 45" dur="14s" repeatCount="indefinite"/>')
-    o.append(f'  <g transform="scale(-1, 1)">')
-    o.append(f'    <path d="M 0 0 L 15 -2 L 20 -7 L 23 -7 L 21 -2 L 35 -2 L 37 -4 L 39 -4 L 38 1 L 18 1 L 16 4 L 13 4 L 14 1 L 0 0 Z" fill="#94a3b8"/>')
-    o.append(f'    <circle cx="38" cy="-4" r="1.5" fill="#ef4444">')
-    o.append(f'      <animate attributeName="opacity" values="0;1;0" dur="0.8s" repeatCount="indefinite"/>')
-    o.append(f'    </circle>')
-    o.append(f'    <circle cx="21" cy="-7" r="1.5" fill="#22c55e">')
-    o.append(f'      <animate attributeName="opacity" values="0;1;0" dur="1s" repeatCount="indefinite"/>')
-    o.append(f'    </circle>')
-    o.append(f'  </g>')
-    o.append(f'</g>')
-    
-    o.append(f'<text x="{svg_w//2}" y="32" text-anchor="middle" font-size="16" fill="#f8fafc" font-family="{FONT}" font-weight="bold">&#x1F3D9;&#xFE0F; GitHub City Skyline — {mname}</text>')
-    
-    draw_street(o, svg_w)
-    
+    # Centraliza o quarteirão: meses têm de 28 a 31 dias.
+    start = (W - (last_day * (LOT_W + GAP) - GAP)) // 2
     for d in range(1, last_day + 1):
-        x = ML + (d - 1) * (LOT_W + GAP)
-        commits = counts.get(d, 0)
-        cur = datetime.date(year, month, d)
-        
-        is_today = cur == today
-        is_future = cur > today
-        day_seed = (year * 100 + month) * 100 + d
-        
-        o.append(f'<g>')
-        o.append(f'<title>Dia {d}: {commits} {"commit" if commits == 1 else "commits"}</title>')
-        o.append(f'<line x1="{x + LOT_W//2}" y1="50" x2="{x + LOT_W//2}" y2="{GROUND_Y}" stroke="#334155" stroke-width="0.5" stroke-dasharray="2,4"/>')
-        
-        if is_future:
-            draw_construction(o, x)
+        x, commits = start + (d - 1) * (LOT_W + GAP), counts.get(d, 0)
+        date = datetime.date(year, month, d)
+        lot_rng = random.Random(date.toordinal())
+        future = date > today
+        o.append(f'<g class="lot"><title>{d:02d}/{month:02d}: {"em construção" if future else plural(commits)}</title>')
+        if future:
+            draw_construction(o, x, d)
         elif commits == 0:
-            if day_seed % 5 == 0:
-                draw_road_lamp(o, x)
+            draw_quiet_lot(o, x, d, lot_rng)
         elif commits == 1:
             draw_park(o, x)
         else:
-            draw_detailed_building(o, x, commits, day_seed)
-            h = building_height(commits)
-            b_width = 14
-            b_height = 10
-            by = 42 if h >= 310 else (GROUND_Y - h - 16)
-            o.append(f'<rect x="{x + LOT_W//2 - b_width//2}" y="{by}" width="{b_width}" height="{b_height}" fill="#f59e0b" rx="2"/>')
-            o.append(f'<text x="{x + LOT_W//2}" y="{by + 8}" text-anchor="middle" font-size="8" fill="#0f172a" font-weight="bold" font-family="{FONT}">{commits}</text>')
-        
-        lbl_color = "#f59e0b" if is_today else "#94a3b8"
-        font_w = "bold" if is_today else "normal"
-        o.append(f'<text x="{x + LOT_W//2}" y="{GROUND_Y + 20}" text-anchor="middle" font-size="10" fill="{lbl_color}" font-weight="{font_w}" font-family="{FONT}">{d}</text>')
-        
-        if is_today:
-            o.append(f'<polygon points="{x+LOT_W//2-4},{GROUND_Y+25} {x+LOT_W//2+4},{GROUND_Y+25} {x+LOT_W//2},{GROUND_Y+30}" fill="#f59e0b"/>')
+            draw_building(o, x, commits, lot_rng)
+        mid = x + LOT_W // 2
+        if date == today:
+            o.append(rect(mid - 10, GROUND_Y + 2, 20, 12, 'fill="#f59e0b" rx="3"'))
+        color = "#0f172a" if date == today else "#e2e8f0"
+        o.append(f'<text x="{mid}" y="{GROUND_Y + 12}" text-anchor="middle" font-size="10" font-weight="bold" '
+                 f'fill="{color}">{d}</text></g>')
 
-        o.append(f'</g>')
-
-    o.append(f'<g>')
-    o.append(f'  <g>')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="{svg_w + 20} {GROUND_Y + 4}" to="-20 {GROUND_Y + 4}" dur="25s" repeatCount="indefinite"/>')
-    o.append(f'    <circle cx="0" cy="-6" r="1.8" fill="#ec4899"/>')
-    o.append(f'    <line x1="0" y1="-4.2" x2="0" y2="-1" stroke="#ec4899" stroke-width="1.6"/>')
-    o.append(f'    <line x1="0" y1="-1" x2="-1.2" y2="2" stroke="#ec4899" stroke-width="1.2">')
-    o.append(f'      <animateTransform attributeName="transform" type="rotate" values="15 0 -1; -15 0 -1; 15 0 -1" dur="0.6s" repeatCount="indefinite"/>')
-    o.append(f'    </line>')
-    o.append(f'    <line x1="0" y1="-1" x2="1.2" y2="2" stroke="#ec4899" stroke-width="1.2">')
-    o.append(f'      <animateTransform attributeName="transform" type="rotate" values="-15 0 -1; 15 0 -1; -15 0 -1" dur="0.6s" repeatCount="indefinite"/>')
-    o.append(f'    </line>')
-    o.append(f'  </g>')
-    o.append(f'  <g>')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="-100 {GROUND_Y + 4}" to="{svg_w + 20} {GROUND_Y + 4}" dur="22s" repeatCount="indefinite"/>')
-    o.append(f'    <circle cx="0" cy="-6" r="1.8" fill="#14b8a6"/>')
-    o.append(f'    <line x1="0" y1="-4.2" x2="0" y2="-1" stroke="#14b8a6" stroke-width="1.6"/>')
-    o.append(f'    <line x1="0" y1="-1" x2="-1.2" y2="2" stroke="#14b8a6" stroke-width="1.2">')
-    o.append(f'      <animateTransform attributeName="transform" type="rotate" values="15 0 -1; -15 0 -1; 15 0 -1" dur="0.5s" repeatCount="indefinite"/>')
-    o.append(f'    </line>')
-    o.append(f'    <line x1="0" y1="-1" x2="1.2" y2="2" stroke="#14b8a6" stroke-width="1.2">')
-    o.append(f'      <animateTransform attributeName="transform" type="rotate" values="-15 0 -1; 15 0 -1; -15 0 -1" dur="0.5s" repeatCount="indefinite"/>')
-    o.append(f'    </line>')
-    o.append(f'  </g>')
-    o.append(f'  <g>')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="{svg_w + 120} {GROUND_Y + 4}" to="-20 {GROUND_Y + 4}" dur="28s" repeatCount="indefinite"/>')
-    o.append(f'    <circle cx="0" cy="-6" r="1.8" fill="#a855f7"/>')
-    o.append(f'    <line x1="0" y1="-4.2" x2="0" y2="-1" stroke="#a855f7" stroke-width="1.6"/>')
-    o.append(f'    <line x1="0" y1="-1" x2="-1.2" y2="2" stroke="#a855f7" stroke-width="1.2">')
-    o.append(f'      <animateTransform attributeName="transform" type="rotate" values="15 0 -1; -15 0 -1; 15 0 -1" dur="0.7s" repeatCount="indefinite"/>')
-    o.append(f'    </line>')
-    o.append(f'    <line x1="0" y1="-1" x2="1.2" y2="2" stroke="#a855f7" stroke-width="1.2">')
-    o.append(f'      <animateTransform attributeName="transform" type="rotate" values="-15 0 -1; 15 0 -1; -15 0 -1" dur="0.7s" repeatCount="indefinite"/>')
-    o.append(f'    </line>')
-    o.append(f'  </g>')
-    o.append(f'  <g>')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="-220 {GROUND_Y + 4}" to="{svg_w + 20} {GROUND_Y + 4}" dur="26s" repeatCount="indefinite"/>')
-    o.append(f'    <circle cx="0" cy="-6" r="1.8" fill="#f97316"/>')
-    o.append(f'    <line x1="0" y1="-4.2" x2="0" y2="-1" stroke="#f97316" stroke-width="1.6"/>')
-    o.append(f'    <line x1="0" y1="-1" x2="-1.2" y2="2" stroke="#f97316" stroke-width="1.2">')
-    o.append(f'      <animateTransform attributeName="transform" type="rotate" values="15 0 -1; -15 0 -1; 15 0 -1" dur="0.6s" repeatCount="indefinite"/>')
-    o.append(f'    </line>')
-    o.append(f'    <line x1="0" y1="-1" x2="1.2" y2="2" stroke="#f97316" stroke-width="1.2">')
-    o.append(f'      <animateTransform attributeName="transform" type="rotate" values="-15 0 -1; 15 0 -1; -15 0 -1" dur="0.6s" repeatCount="indefinite"/>')
-    o.append(f'    </line>')
-    o.append(f'  </g>')
-    o.append(f'</g>')
-    
-    o.append(f'<g>')
-    o.append(f'  <g>')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="{svg_w + 30} {GROUND_Y + 10}" to="-30 {GROUND_Y + 10}" dur="12s" repeatCount="indefinite"/>')
-    o.append(f'    <rect x="-11" y="0" width="22" height="7" fill="#ef4444" rx="1.5"/>')
-    o.append(f'    <path d="M -7 0 L -4 -4 L 4 -4 L 7 0 Z" fill="#ef4444"/>')
-    o.append(f'    <path d="M -5 0 L -3 -3 L 3 -3 L 5 0 Z" fill="#e2e8f0" opacity="0.75"/>')
-    o.append(f'    <circle cx="-5" cy="7" r="2.5" fill="#0f172a"/>')
-    o.append(f'    <circle cx="5" cy="7" r="2.5" fill="#0f172a"/>')
-    o.append(f'    <polygon points="-11,2 -26,0 -26,6 -11,5" fill="#fef08a" opacity="var(--car-headlight-glow)"/>')
-    o.append(f'  </g>')
-    o.append(f'  <g>')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="-150 {GROUND_Y + 21}" to="{svg_w + 30} {GROUND_Y + 21}" dur="10s" repeatCount="indefinite"/>')
-    o.append(f'    <rect x="-11" y="0" width="22" height="7" fill="#3b82f6" rx="1.5"/>')
-    o.append(f'    <path d="M -7 0 L -4 -4 L 4 -4 L 7 0 Z" fill="#3b82f6"/>')
-    o.append(f'    <path d="M -5 0 L -3 -3 L 3 -3 L 5 0 Z" fill="#e2e8f0" opacity="0.75"/>')
-    o.append(f'    <circle cx="-5" cy="7" r="2.5" fill="#0f172a"/>')
-    o.append(f'    <circle cx="5" cy="7" r="2.5" fill="#0f172a"/>')
-    o.append(f'    <polygon points="11,2 26,0 26,6 11,5" fill="#fef08a" opacity="var(--car-headlight-glow)"/>')
-    o.append(f'  </g>')
-    o.append(f'  <g>')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="{svg_w + 250} {GROUND_Y + 10}" to="-30 {GROUND_Y + 10}" dur="14s" repeatCount="indefinite"/>')
-    o.append(f'    <rect x="-11" y="0" width="22" height="7" fill="#f59e0b" rx="1.5"/>')
-    o.append(f'    <path d="M -7 0 L -4 -4 L 4 -4 L 7 0 Z" fill="#f59e0b"/>')
-    o.append(f'    <path d="M -5 0 L -3 -3 L 3 -3 L 5 0 Z" fill="#e2e8f0" opacity="0.75"/>')
-    o.append(f'    <circle cx="-5" cy="7" r="2.5" fill="#0f172a"/>')
-    o.append(f'    <circle cx="5" cy="7" r="2.5" fill="#0f172a"/>')
-    o.append(f'    <polygon points="-11,2 -26,0 -26,6 -11,5" fill="#fef08a" opacity="var(--car-headlight-glow)"/>')
-    o.append(f'  </g>')
-    o.append(f'  <g>')
-    o.append(f'    <animateTransform attributeName="transform" type="translate" from="-400 {GROUND_Y + 21}" to="{svg_w + 30} {GROUND_Y + 21}" dur="13s" repeatCount="indefinite"/>')
-    o.append(f'    <rect x="-11" y="0" width="22" height="7" fill="#10b981" rx="1.5"/>')
-    o.append(f'    <path d="M -7 0 L -4 -4 L 4 -4 L 7 0 Z" fill="#10b981"/>')
-    o.append(f'    <path d="M -5 0 L -3 -3 L 3 -3 L 5 0 Z" fill="#e2e8f0" opacity="0.75"/>')
-    o.append(f'    <circle cx="-5" cy="7" r="2.5" fill="#0f172a"/>')
-    o.append(f'    <circle cx="5" cy="7" r="2.5" fill="#0f172a"/>')
-    o.append(f'    <polygon points="11,2 26,0 26,6 11,5" fill="#fef08a" opacity="var(--car-headlight-glow)"/>')
-    o.append(f'  </g>')
-    o.append(f'</g>')
-    
-    ly = H - 16
-    items = [
-        ("#1e293b", "0 commits"),
-        ("#16a34a", "1 commit (Praça)"),
-        ("#3b82f6", "2-3 commits"),
-        ("#8b5cf6", "4-6 commits"),
-        ("#0d9488", "7-10 commits"),
-        ("#f59e0b", "11+ commits")
-    ]
-    lx = ML
-    for color, label in items:
-        o.append(f'<rect x="{lx}" y="{ly-8}" width="10" height="8" fill="{color}" rx="1" stroke="#475569" stroke-width="0.5"/>')
-        o.append(f'<text x="{lx+14}" y="{ly-1}" font-size="9" fill="#94a3b8" font-family="{FONT}">{label}</text>')
-        lx += 145
-        
+    draw_traffic(o)
+    draw_legend(o)
     o.append("</svg>")
     return "\n".join(o)
 
-def generate_html(all_data):
-    data_json = json.dumps(all_data)
-    return f"""<!DOCTYPE html>
+
+# ---------------------------------------------------------------- página
+
+PAGE = """<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-<meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>GitHub City Skyline</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GitHub City — __USER__</title>
 <style>
-* {{ box-sizing: border-box; margin: 0; padding: 0; }}
-body {{ background: #070b19; color: #f8fafc; font-family: monospace; min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 24px; }}
-h1 {{ font-size: 1.6rem; color: #f8fafc; margin-bottom: 20px; letter-spacing: 2px; text-shadow: 0 2px 4px rgba(0,0,0,0.5); }}
-.controls {{ display: flex; gap: 12px; align-items: center; margin-bottom: 24px; background: #0f172a; padding: 10px 20px; border-radius: 8px; border: 1px solid #1e293b; }}
-label {{ color: #94a3b8; font-size: 0.95rem; }}
-select {{ background: #1e293b; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 8px 16px; font-family: monospace; font-size: 0.95rem; cursor: pointer; outline: none; }}
-select:focus {{ border-color: #3b82f6; }}
-.city-wrapper {{ width: 100%; max-width: 1000px; overflow-x: auto; background: #0f172a; border-radius: 12px; border: 1px solid #1e293b; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.5); padding: 15px; margin-bottom: 20px; }}
-.city-wrapper::-webkit-scrollbar {{ height: 8px; }}
-.city-wrapper::-webkit-scrollbar-track {{ background: #0f172a; }}
-.city-wrapper::-webkit-scrollbar-thumb {{ background: #334155; border-radius: 4px; }}
-.city-wrapper::-webkit-scrollbar-thumb:hover {{ background: #475569; }}
+:root { color-scheme: light dark; --bg: #eef4fa; --card: #fff; --line: #cbd5e1; --ink: #0f172a; --soft: #475569; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #070b19; --card: #0f172a; --line: #26334d; --ink: #f8fafc; --soft: #a5b4cf; }
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--bg); color: var(--ink); font-family: ui-monospace, Consolas, monospace; padding: 28px 16px; }
+main { max-width: 1100px; margin: auto; }
+header { display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+h1 { font-size: 1.4rem; }
+nav { display: flex; gap: 8px; max-width: 100%; }
+nav select { flex: 1; min-width: 0; }
+button, select { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 9px 13px; cursor: pointer; }
+button:disabled { opacity: .4; cursor: default; }
+:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+#city { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+#city svg { display: block; width: 100%; min-width: 760px; height: auto; }
+.lot:hover { filter: brightness(1.25); }
+dl { display: flex; flex-wrap: wrap; gap: 12px 40px; margin-top: 18px; }
+dt { color: var(--soft); font-size: .85rem; }
+dd { font-size: 1.15rem; font-weight: bold; margin-top: 3px; }
 </style>
 </head>
 <body>
-<h1>&#x1F3D9;&#xFE0F; GitHub City Skyline</h1>
-<div class="controls">
-  <label for="sel">Mês Selecionado:</label>
-  <select id="sel"></select>
-</div>
-<div class="city-wrapper" id="container"></div>
+<main>
+<header>
+  <h1>🏙️ GitHub City — __USER__</h1>
+  <nav aria-label="Escolher mês">
+    <button id="prev" aria-label="Mês anterior">←</button>
+    <select id="sel" aria-label="Mês"></select>
+    <button id="next" aria-label="Próximo mês">→</button>
+  </nav>
+</header>
+<div id="city" tabindex="0" aria-label="Cidade do mês"></div>
+<dl id="stats"></dl>
+</main>
 <script>
-const DATA = {data_json};
+const MONTHS = __DATA__;
+const $ = id => document.getElementById(id);
+const sel = $("sel");
+MONTHS.forEach((m, i) => sel.add(new Option(m.label, i)));
 
-function adjustColor(hex, amount) {{
-    hex = hex.replace('#', '');
-    let r = parseInt(hex.substring(0, 2), 16) + amount;
-    let g = parseInt(hex.substring(2, 4), 16) + amount;
-    let b = parseInt(hex.substring(4, 6), 16) + amount;
-    r = Math.max(0, Math.min(255, r));
-    g = Math.max(0, Math.min(255, g));
-    b = Math.max(0, Math.min(255, b));
-    return "#" + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1);
-}}
-
-function render(yr, mo, counts) {{
-    const lastDay = new Date(yr, mo, 0).getDate();
-    const today = new Date();
-    const mNames = ["Janeiro","Fevereiro","Março","Abril","Maio","Junho","Julho","Agosto","Setembro","Outubro","Novembro","Dezembro"];
-    const mname = mNames[mo-1] + " " + yr;
-    
-    const W = 980, GROUND_Y = 290, H = 360, LOT_W = 26, GAP = 4, ML = 20;
-    const svgW = Math.max(W, ML * 2 + lastDay * (LOT_W + GAP) - GAP);
-    
-    let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${{svgW}}" height="${{H}}" viewBox="0 0 ${{svgW}} ${{H}}">`;
-    svg += `<defs>
-      <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#070b19"/>
-        <stop offset="60%" stop-color="#10172a"/>
-        <stop offset="100%" stop-color="#1e1b4b"/>
-      </linearGradient>
-    </defs>`;
-    svg += `<rect width="${{svgW}}" height="${{H}}" fill="url(#skyGrad)"/>`;
-    
-    let seed = 42;
-    function rng() {{
-        let x = Math.sin(seed++) * 10000;
-        return x - Math.floor(x);
-    }}
-    for(let i=0; i<90; i++) {{
-        let sx = rng() * svgW, sy = rng() * (GROUND_Y - 20);
-        let op = 0.2 + rng() * 0.7, r = 0.5 + rng() * 1.0;
-        svg += `<circle cx="${{sx}}" cy="${{sy}}" r="${{r}}" fill="#ffffff" opacity="${{op}}"/>`;
-    }}
-    
-    svg += `<text x="${{svgW/2}}" y="32" text-anchor="middle" font-size="16" fill="#f8fafc" font-family="monospace" font-weight="bold">&#x1F3D9;&#xFE0F; GitHub City Skyline — ${{mname}}</text>`;
-    svg += `<rect x="0" y="${{GROUND_Y}}" width="${{svgW}}" height="8" fill="#475569"/>`;
-    svg += `<rect x="0" y="${{GROUND_Y+8}}" width="${{svgW}}" height="28" fill="#1e293b"/>`;
-    svg += `<line x1="0" y1="${{GROUND_Y+22}}" x2="${{svgW}}" y2="${{GROUND_Y+22}}" stroke="#e2e8f0" stroke-width="2" stroke-dasharray="12,12"/>`;
-    
-    for (let d = 1; d <= lastDay; d++) {{
-        const x = ML + (d - 1) * (LOT_W + GAP);
-        const commits = counts[d] || 0;
-        const curDate = new Date(yr, mo - 1, d);
-        const tdToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-        const isToday = curDate.getTime() === tdToday.getTime();
-        const isFuture = curDate > tdToday;
-        const daySeed = (yr * 100 + mo) * 100 + d;
-        
-        svg += `<g>`;
-        svg += `<title>Dia ${{d}}: ${{commits}} ${{commits === 1 ? 'commit' : 'commits'}}</title>`;
-        svg += `<line x1="${{x + LOT_W/2}}" y1="50" x2="${{x + LOT_W/2}}" y2="${{GROUND_Y}}" stroke="#334155" stroke-width="0.5" stroke-dasharray="2,4"/>`;
-        
-        if (isFuture) {{
-            svg += `<rect x="${{x}}" y="${{GROUND_Y-40}}" width="${{LOT_W}}" height="40" fill="none" stroke="#475569" stroke-width="1" stroke-dasharray="3,3" rx="1"/>`;
-            const mx = x + LOT_W / 2;
-            svg += `<line x1="${{mx}}" y1="${{GROUND_Y-40}}" x2="${{mx}}" y2="${{GROUND_Y-52}}" stroke="#64748b" stroke-width="1.5"/>`;
-            svg += `<line x1="${{mx}}" y1="${{GROUND_Y-52}}" x2="${{mx+10}}" y2="${{GROUND_Y-52}}" stroke="#64748b" stroke-width="1.5"/>`;
-        }} else if (commits === 0) {{
-            if (daySeed % 5 === 0) {{
-                const lx = x + LOT_W / 2;
-                svg += `<line x1="${{lx}}" y1="${{GROUND_Y}}" x2="${{lx}}" y2="${{GROUND_Y-24}}" stroke="#64748b" stroke-width="1.5"/>`;
-                svg += `<path d="M ${{lx}} ${{GROUND_Y-24}} Q ${{lx+5}} ${{GROUND_Y-26}} ${{lx+8}} ${{GROUND_Y-22}}" fill="none" stroke="#64748b" stroke-width="1.5"/>`;
-                svg += `<circle cx="${{lx+8}}" cy="${{GROUND_Y-21}}" r="2" fill="#fef08a"/>`;
-            }}
-        }} else if (commits === 1) {{
-            svg += `<rect x="${{x}}" y="${{GROUND_Y-6}}" width="${{LOT_W}}" height="6" fill="#15803d" rx="1"/>`;
-            svg += `<rect x="${{x+3}}" y="${{GROUND_Y-9}}" width="6" height="3" fill="#b45309"/>`;
-            svg += `<line x1="${{x+3}}" y1="${{GROUND_Y-9}}" x2="${{x+3}}" y2="${{GROUND_Y-6}}" stroke="#78350f" stroke-width="1"/>`;
-            svg += `<line x1="${{x+9}}" y1="${{GROUND_Y-9}}" x2="${{x+9}}" y2="${{GROUND_Y-6}}" stroke="#78350f" stroke-width="1"/>`;
-            svg += `<rect x="${{x+17}}" y="${{GROUND_Y-16}}" width="2" height="10" fill="#78350f"/>`;
-            svg += `<circle cx="${{x+18}}" cy="${{GROUND_Y-19}}" r="7" fill="#16a34a"/>`;
-            svg += `<circle cx="${{x+15}}" cy="${{GROUND_Y-22}}" r="5" fill="#22c55e"/>`;
-        }} else {{
-            let h = commits <= 3 ? 60 : commits <= 6 ? 110 : commits <= 10 ? 160 : commits <= 15 ? 210 : 310;
-            const yPos = GROUND_Y - h;
-            const style = daySeed % 4;
-            const palettes = [
-                ["#3b82f6", "#2563eb", "#1d4ed8"],
-                ["#b45309", "#92400e", "#78350f"],
-                ["#8b5cf6", "#7c3aed", "#6d28d9"],
-                ["#0d9488", "#0f766e", "#115e59"]
-            ];
-            const colors = palettes[style];
-            
-            svg += `<defs>
-              <linearGradient id="grad_h_${{daySeed}}" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="${{colors[0]}}"/>
-                <stop offset="100%" stop-color="${{colors[2]}}"/>
-              </linearGradient>
-            </defs>`;
-            svg += `<rect x="${{x}}" y="${{yPos}}" width="${{LOT_W}}" height="${{h}}" fill="url(#grad_h_${{daySeed}})" rx="1"/>`;
-            svg += `<rect x="${{x+LOT_W-4}}" y="${{yPos}}" width="4" height="${{h}}" fill="#000000" opacity="0.2"/>`;
-            svg += `<rect x="${{x+LOT_W/2-3}}" y="${{GROUND_Y-8}}" width="6" height="8" fill="#1e293b"/>`;
-            svg += `<rect x="${{x+LOT_W/2-2}}" y="${{GROUND_Y-7}}" width="2" height="7" fill="#fef08a" opacity="0.8"/>`;
-            
-            let winSeed = daySeed + 100;
-            function rngWin() {{
-                let x = Math.sin(winSeed++) * 10000;
-                return x - Math.floor(x);
-            }}
-            
-            if (style === 0) {{
-                const cols = 3, rows = Math.max(1, Math.floor((h - 15) / 10));
-                for(let r=0; r<rows; r++) {{
-                    for(let c=0; c<cols; c++) {{
-                        if (rngWin() < 0.75) {{
-                            svg += `<rect x="${{x+3+c*7}}" y="${{yPos+8+r*9}}" width="4" height="6" fill="#fef08a" opacity="0.9"/>`;
-                        }}
-                    }}
-                }}
-                svg += `<line x1="${{x+LOT_W/2}}" y1="${{yPos}}" x2="${{x+LOT_W/2}}" y2="${{yPos-15}}" stroke="#94a3b8" stroke-width="1.5"/>`;
-                svg += `<circle cx="${{x+LOT_W/2}}" cy="${{yPos-15}}" r="2" fill="#ef4444"/>`;
-            }} else if (style === 1) {{
-                const cols = 2, rows = Math.max(1, Math.floor((h - 15) / 12));
-                for(let r=0; r<rows; r++) {{
-                    for(let c=0; c<cols; c++) {{
-                        if (rngWin() < 0.8) {{
-                            let wx = x+4+c*11, wy = yPos+8+r*11;
-                            svg += `<path d="M ${{wx}} ${{wy+8}} L ${{wx}} ${{wy+3}} A 3 3 0 0 1 ${{wx+6}} ${{wy+3}} L ${{wx+6}} ${{wy+8}} Z" fill="#fef08a" opacity="0.9"/>`;
-                        }}
-                    }}
-                }}
-                svg += `<polygon points="${{x-2}},${{yPos}} ${{x+LOT_W/2}},${{yPos-10}} ${{x+LOT_W+2}},${{yPos}}" fill="${{colors[1]}}" stroke="#1e293b" stroke-width="1"/>`;
-            }} else if (style === 2) {{
-                const cols = 2, rows = Math.max(1, Math.floor((h - 15) / 14));
-                for(let r=0; r<rows; r++) {{
-                    for(let c=0; c<cols; c++) {{
-                        if (rngWin() < 0.7) {{
-                            let wx = x+4+c*10, wy = yPos+8+r*13;
-                            svg += `<rect x="${{wx}}" y="${{wy}}" width="8" height="10" fill="#fef08a" opacity="0.95"/>`;
-                            svg += `<line x1="${{wx}}" y1="${{wy+5}}" x2="${{wx+8}}" y2="${{wy+5}}" stroke="${{colors[2]}}" stroke-width="0.5"/>`;
-                        }}
-                    }}
-                }}
-                svg += `<rect x="${{x+4}}" y="${{yPos-8}}" width="8" height="8" fill="#64748b" rx="1"/>`;
-                svg += `<line x1="${{x+5}}" y1="${{yPos}}" x2="${{x+5}}" y2="${{yPos-8}}" stroke="#475569" stroke-width="1"/>`;
-                svg += `<line x1="${{x+11}}" y1="${{yPos}}" x2="${{x+11}}" y2="${{yPos-8}}" stroke="#475569" stroke-width="1"/>`;
-            }} else {{
-                const cols = 2, rows = Math.max(1, Math.floor((h - 15) / 15));
-                for(let r=0; r<rows; r++) {{
-                    for(let c=0; c<cols; c++) {{
-                        let wx = x+4+c*11, wy = yPos+8+r*14;
-                        if (rngWin() < 0.8) {{
-                            svg += `<rect x="${{wx}}" y="${{wy}}" width="6" height="8" fill="#fef08a" opacity="0.9"/>`;
-                        }}
-                        svg += `<rect x="${{wx-1}}" y="${{wy+8}}" width="8" height="2" fill="#cbd5e1"/>`;
-                    }}
-                }}
-                svg += `<path d="M ${{x+2}} ${{yPos}} A ${{LOT_W/2-2}} ${{LOT_W/2-2}} 0 0 1 ${{x+LOT_W-2}} ${{yPos}} Z" fill="${{colors[1]}}"/>`;
-            }}
-            
-            const bWidth = 14, bHeight = 10;
-            const by = h >= 310 ? 42 : yPos - 16;
-            svg += `<rect x="${{x + LOT_W/2 - bWidth/2}}" y="${{by}}" width="${{bWidth}}" height="${{bHeight}}" fill="#f59e0b" rx="2"/>`;
-            svg += `<text x="${{x + LOT_W/2}}" y="${{by + 8}}" text-anchor="middle" font-size="8" fill="#0f172a" font-weight="bold" font-family="monospace">${{commits}}</text>`;
-        }}
-        
-        let lblColor = isToday ? "#f59e0b" : "#94a3b8";
-        let fontW = isToday ? "bold" : "normal";
-        svg += `<text x="${{x + LOT_W/2}}" y="${{GROUND_Y+20}}" text-anchor="middle" font-size="10" fill="${{lblColor}}" font-weight="${{fontW}}" font-family="monospace">${{d}}</text>`;
-        
-        if (isToday) {{
-            svg += `<polygon points="${{x+LOT_W/2-4}},${{GROUND_Y+25}} ${{x+LOT_W/2+4}},${{GROUND_Y+25}} ${{x+LOT_W/2}},${{GROUND_Y+30}}" fill="#f59e0b"/>`;
-        }}
-        
-        svg += `</g>`;
-    }}
-
-    const ly = H - 16;
-    const legendItems = [
-        ["#1e293b", "0 commits"],
-        ["#16a34a", "1 commit (Praça)"],
-        ["#3b82f6", "2-3 commits"],
-        ["#8b5cf6", "4-6 commits"],
-        ["#0d9488", "7-10 commits"],
-        ["#f59e0b", "11+ commits"]
-    ];
-    let lx = ML;
-    legendItems.forEach(item => {{
-        svg += `<rect x="${{lx}}" y="${{ly-8}}" width="10" height="8" fill="${{item[0]}}" rx="1" stroke="#475569" stroke-width="0.5"/>`;
-        svg += `<text x="${{lx+14}}" y="${{ly-1}}" font-size="9" fill="#94a3b8" font-family="monospace">${{item[1]}}</text>`;
-        lx += 145;
-    }});
-    
-    svg += `</svg>`;
-    return svg;
-}}
-
-const sel = document.getElementById("sel");
-const keys = Object.keys(DATA).sort().reverse();
-keys.forEach(k => {{
-    const opt = document.createElement("option");
-    opt.value = k; opt.textContent = k;
-    sel.appendChild(opt);
-}});
-
-sel.addEventListener("change", () => {{
-    const [y, m] = sel.value.split("-").map(Number);
-    document.getElementById("container").innerHTML = render(y, m, DATA[sel.value] || {{}});
-}});
-
-if (keys.length > 0) {{
-    sel.value = keys[0];
-    sel.dispatchEvent(new Event("change"));
-}}
+function show(i) {
+  const m = MONTHS[i];
+  sel.value = i;
+  $("prev").disabled = i === MONTHS.length - 1;
+  $("next").disabled = i === 0;
+  $("city").innerHTML = m.svg;
+  $("stats").innerHTML = m.stats.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("");
+  history.replaceState(null, "", "#" + m.key);
+}
+sel.onchange = () => show(+sel.value);
+$("prev").onclick = () => show(+sel.value + 1);
+$("next").onclick = () => show(+sel.value - 1);
+show(Math.max(0, MONTHS.findIndex(m => "#" + m.key === location.hash)));
 </script>
 </body>
-</html>"""
+</html>
+"""
+
+
+def month_stats(month, counts):
+    active = [d for d in sorted(counts) if counts[d]]
+    streak = best_streak = 0
+    for d in sorted(counts):
+        streak = streak + 1 if counts[d] else 0
+        best_streak = max(best_streak, streak)
+    best = max(active, key=counts.get, default=None)
+    return [
+        ["Commits", sum(counts.values())],
+        ["Dias ativos", len(active)],
+        ["Maior sequência", f"{best_streak} {'dia' if best_streak == 1 else 'dias'}"],
+        ["Melhor dia", f"{best:02d}/{month:02d} ({counts[best]})" if best else "—"],
+    ]
+
+
+def generate_html(all_data, today, last_active=None):
+    months = []
+    for key in sorted(all_data, reverse=True):
+        year, month = map(int, key.split("-"))
+        counts = all_data[key]
+        months.append({
+            "key": key,
+            "label": f"{MESES[month - 1]} {year} · {plural(sum(counts.values()))}",
+            "stats": month_stats(month, counts),
+            "svg": generate_svg(year, month, counts, today, last_active),
+        })
+    data = json.dumps(months, ensure_ascii=False).replace("</", "<\\/")
+    return PAGE.replace("__USER__", GITHUB_USER).replace("__DATA__", data)
+
+
+# ---------------------------------------------------------------- caminhos procedurais
 
 def generate_procedural_paths_svg():
     TILE = 24
@@ -1234,65 +989,68 @@ def generate_tomb_svg():
     return generate_procedural_paths_svg()
 
 def load_existing_data(output_dir):
-    path = os.path.join(output_dir, "data.json")
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+    """Histórico já publicado, com os dias convertidos para int."""
+    raw = None
     try:
-        import subprocess
-        out = subprocess.check_output(["git", "show", "origin/stats:data.json"], stderr=subprocess.DEVNULL)
-        return json.loads(out.decode("utf-8"))
-    except Exception:
-        pass
-    return {}
+        with open(os.path.join(output_dir, "data.json"), encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        try:
+            raw = json.loads(subprocess.check_output(
+                ["git", "show", "origin/stats:data.json"], stderr=subprocess.DEVNULL))
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            pass
+    if not isinstance(raw, dict):
+        return {}
+    return {key: {int(d): n for d, n in days.items()} for key, days in raw.items()}
+
+
+def write(output, name, content):
+    with open(os.path.join(output, name), "w", encoding="utf-8") as f:
+        f.write(content)
+
 
 def main():
-    today = datetime.date.today()
+    today = datetime.datetime.now(TZ).date()
     output = "dist"
     os.makedirs(output, exist_ok=True)
-    existing_all = load_existing_data(output)
-    all_data = {}
-    for i in range(6):
-        m, y = today.month - i, today.year
-        while m < 1:
-            m += 12
-            y -= 1
+
+    # Parte do histórico publicado: meses fora da janela de busca são preservados.
+    all_data = load_existing_data(output)
+    repos = fetch_repos()
+    for i in range(MONTHS_BACK):
+        y, m = divmod(today.year * 12 + today.month - 1 - i, 12)
+        m += 1
         key = f"{y}-{m:02d}"
-        counts = commits_by_day(y, m)
-        if key in existing_all and isinstance(existing_all[key], dict):
-            for day_str, old_cnt in existing_all[key].items():
-                try:
-                    d_int = int(day_str)
-                    counts[d_int] = max(counts.get(d_int, 0), old_cnt)
-                except ValueError:
-                    pass
-        all_data[key] = counts
-        print(f"  {key}: {sum(counts.values())} commits")
-    
-    with open(f"{output}/data.json", "w") as f:
-        json.dump(all_data, f)
-        
-    cur = f"{today.year}-{today.month:02d}"
-    with open(f"{output}/skyline_v3.svg", "w", encoding="utf-8") as f:
-        f.write(generate_svg(today.year, today.month, all_data.get(cur, {})))
-        
-    procedural_svg = generate_procedural_paths_svg()
-    with open(f"{output}/tomb_v1.svg", "w", encoding="utf-8") as f:
-        f.write(procedural_svg)
-    with open(f"{output}/caminhos_v1.svg", "w", encoding="utf-8") as f:
-        f.write(procedural_svg)
-    with open(f"{output}/caminhos_v2.svg", "w", encoding="utf-8") as f:
-        f.write(procedural_svg)
-    with open(f"{output}/caminhos_v3.svg", "w", encoding="utf-8") as f:
-        f.write(procedural_svg)
-        
-    with open(f"{output}/index.html", "w", encoding="utf-8") as f:
-        f.write(generate_html(all_data))
-        
+        old, new = all_data.get(key), commits_by_day(y, m, repos)
+        if new is None and old is None:
+            if i == 0:
+                sys.exit("Nenhuma fonte de commits respondeu; mantendo a cidade já publicada.")
+            print(f"  {key}: sem dados, tentando de novo na próxima execução")
+            continue
+        old, new = old or {}, new or {}
+        all_data[key] = {d: max(old.get(d, 0), new.get(d, 0))
+                         for d in range(1, calendar.monthrange(y, m)[1] + 1)}
+        print(f"  {key}: {plural(sum(all_data[key].values()))}")
+
+    last_active = max((datetime.date(*map(int, key.split("-")), d)
+                       for key, days in all_data.items() for d, n in days.items() if n), default=None)
+    cur = f"{today:%Y-%m}"
+    write(output, "data.json", json.dumps(all_data, sort_keys=True))
+    write(output, "skyline_v3.svg", generate_svg(today.year, today.month, all_data[cur], today, last_active))
+    write(output, "index.html", generate_html(all_data, today, last_active))
+
+    # Sorteio de labirinto pode falhar; isso não deve impedir a cidade de ser publicada.
+    try:
+        procedural_svg = generate_procedural_paths_svg()
+    except RuntimeError as e:
+        print(f"  aviso: {e}", file=sys.stderr)
+    else:
+        for name in ("tomb_v1.svg", "caminhos_v1.svg", "caminhos_v2.svg", "caminhos_v3.svg"):
+            write(output, name, procedural_svg)
+
     print("Concluído!")
+
 
 if __name__ == "__main__":
     main()
